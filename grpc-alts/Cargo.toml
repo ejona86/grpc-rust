@@ -25,14 +25,14 @@ allowed_external_types = [
 
 [dependencies]
 aws-lc-rs = { workspace = true, features = ["aws-lc-sys", "prebuilt-nasm"] }
-grpc = { workspace = true }
+grpc = { workspace = true, features = ["__unstable"] }
 grpc-protobuf = { workspace = true }
 protobuf = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros"] }
+tokio = { workspace = true, features = ["io-util", "macros", "sync"] }
 
 [dev-dependencies]
 grpc-tokio = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [build-dependencies]
 grpc-protobuf-build = { workspace = true }

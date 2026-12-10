@@ -38,19 +38,29 @@
 //!
 //! [ALTS]: https://cloud.google.com/docs/security/encryption-in-transit/application-layer-transport-security
 
+mod client;
+mod common;
 mod context;
-#[allow(dead_code)]
 mod crypt;
-#[allow(dead_code)]
 mod handshaker;
 mod proto;
-#[allow(dead_code)]
 mod record;
+mod server;
 
 #[cfg(test)]
 mod test;
 
+use grpc::__unstable::credentials::protocol_info_new;
+use grpc::credentials::ProtocolInfo;
+
+pub use client::AltsChannelCredentials;
+pub use client::AltsChannelCredentialsBuilder;
 pub use context::AltsContext;
 pub use context::RpcProtocolVersion;
 pub use context::RpcProtocolVersions;
 pub use context::client_authorization_check;
+pub use server::AltsServerCredentials;
+pub use server::AltsServerCredentialsBuilder;
+
+/// The security protocol name of ALTS.
+static ALTS_PROTO_INFO: ProtocolInfo = protocol_info_new("alts");
