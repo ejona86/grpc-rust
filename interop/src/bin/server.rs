@@ -32,6 +32,7 @@ use grpc::credentials::LocalServerCredentials;
 use grpc::credentials::ServerCredentials;
 use grpc::server::Http2Listener;
 use grpc::server::Server as GrpcServer;
+use grpc_alts::AltsServerCredentials;
 use grpc_rustls::Identity as GrpcIdentity;
 use grpc_rustls::StaticProvider;
 use grpc_rustls::server::RustlsServerCredentials;
@@ -46,6 +47,7 @@ use tonic::transport::ServerTlsConfig as TonicServerTlsConfig;
 struct Opts {
     port: u16,
     use_tls: bool,
+    use_alts: bool,
     codec: Codec,
 }
 
@@ -69,12 +71,17 @@ impl FromStr for Codec {
 
 impl Opts {
     fn parse() -> Result<Self, pico_args::Error> {
+        Self::parse_from(std::env::args_os().skip(1))
+    }
+
+    fn parse_from(args: impl IntoIterator<Item = OsString>) -> Result<Self, pico_args::Error> {
         // interop/test.sh passes `--use_tls` bare; gRPC's interop harness
         // passes it with a value (`--use_tls=true`).
-        let args: Vec<OsString> = std::env::args_os()
-            .skip(1)
+        let args: Vec<OsString> = args
+            .into_iter()
             .map(|arg| match arg.to_str() {
                 Some("--use_tls") => OsString::from("--use_tls=true"),
+                Some("--use_alts") => OsString::from("--use_alts=true"),
                 _ => arg,
             })
             .collect();
@@ -82,8 +89,19 @@ impl Opts {
         Ok(Self {
             port: pargs.opt_value_from_str("--port")?.unwrap_or(10000),
             use_tls: pargs.opt_value_from_str("--use_tls")?.unwrap_or(false),
+            use_alts: pargs.opt_value_from_str("--use_alts")?.unwrap_or(false),
             codec: pargs.value_from_str("--codec")?,
         })
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.use_tls && self.use_alts {
+            return Err("--use_tls and --use_alts cannot both be set");
+        }
+        if self.use_alts && matches!(self.codec, Codec::Prost) {
+            return Err("--use_alts is not supported with --codec=prost");
+        }
+        Ok(())
     }
 }
 
@@ -92,6 +110,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     interop::trace_init();
 
     let matches = Opts::parse()?;
+    matches.validate()?;
 
     let addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, matches.port));
 
@@ -140,6 +159,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 let provider = StaticProvider::new(vec![identity]);
                 let tls_config = GrpcServerTlsConfig::new(provider);
                 Arc::new(RustlsServerCredentials::new(tls_config)?)
+            } else if matches.use_alts {
+                Arc::new(AltsServerCredentials::new())
             } else {
                 Arc::new(LocalServerCredentials::new())
             };
@@ -151,4 +172,40 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     };
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Opts {
+        Opts::parse_from(args.iter().map(OsString::from)).unwrap()
+    }
+
+    #[test]
+    fn parse_use_alts_flags() {
+        let opts = parse(&["--codec=protobuf"]);
+        assert!(!opts.use_tls);
+        assert!(!opts.use_alts);
+        assert!(opts.validate().is_ok());
+
+        let opts = parse(&["--codec=protobuf", "--use_alts"]);
+        assert!(opts.use_alts);
+        assert!(opts.validate().is_ok());
+
+        let opts = parse(&["--codec=protobuf", "--use_tls=false", "--use_alts=true"]);
+        assert!(!opts.use_tls);
+        assert!(opts.use_alts);
+        assert!(opts.validate().is_ok());
+
+        let opts = parse(&["--codec=protobuf", "--use_alts=false"]);
+        assert!(!opts.use_alts);
+        assert!(opts.validate().is_ok());
+
+        let opts = parse(&["--codec=protobuf", "--use_tls", "--use_alts"]);
+        assert!(opts.validate().is_err());
+
+        let opts = parse(&["--codec=prost", "--use_alts"]);
+        assert!(opts.validate().is_err());
+    }
 }

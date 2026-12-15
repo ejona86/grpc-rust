@@ -28,6 +28,7 @@ tonic-prost = { workspace = true }
 tower = { workspace = true }
 tracing-subscriber = { workspace = true, default-features = true }
 grpc = { workspace = true }
+grpc-alts = { workspace = true }
 grpc-rustls = { workspace = true }
 grpc-tokio = { workspace = true, default-features = true }
 # TODO: Remove once the protobuf-codegen crate supports configuring the path to

@@ -51,6 +51,7 @@ rust-version = "1.88"
 
 # Workspace crates.
 grpc = { path = "grpc", version = "0.10.0", default-features = false }
+grpc-alts = { path = "grpc-alts", version = "0.10.0", default-features = false }
 grpc-google-cloud-auth = { path = "grpc-google-cloud-auth", default-features = false }
 grpc-protobuf = { path = "grpc-protobuf", version = "0.10.0", default-features = false }
 grpc-protobuf-build = { path = "grpc-protobuf-build", version = "0.10.0", default-features = false }

@@ -29,7 +29,9 @@ use std::time::Duration;
 
 use grpc::client::Channel;
 use grpc::client::interceptor::InvokeExt as _;
+use grpc::credentials::ChannelCredentials;
 use grpc::credentials::LocalChannelCredentials;
+use grpc_alts::AltsChannelCredentials;
 use grpc_rustls::RootCertificates;
 use grpc_rustls::StaticProvider;
 use grpc_rustls::client::ClientTlsConfig as GrpcClientTlsConfig;
@@ -50,6 +52,7 @@ struct Opts {
     server_port: u16,
     server_host_override: Option<String>,
     use_tls: bool,
+    use_alts: bool,
     use_test_ca: Option<bool>,
     ca_file: Option<String>,
     test_case: Vec<Testcase>,
@@ -77,12 +80,17 @@ impl FromStr for Codec {
 
 impl Opts {
     fn parse() -> Result<Self, pico_args::Error> {
+        Self::parse_from(std::env::args_os().skip(1))
+    }
+
+    fn parse_from(args: impl IntoIterator<Item = OsString>) -> Result<Self, pico_args::Error> {
         // interop/test.sh passes the boolean flags bare (`--use_tls`); gRPC's
         // interop harness passes them with a value (`--use_tls=true`).
-        let args: Vec<OsString> = std::env::args_os()
-            .skip(1)
+        let args: Vec<OsString> = args
+            .into_iter()
             .map(|arg| match arg.to_str() {
                 Some("--use_tls") => OsString::from("--use_tls=true"),
+                Some("--use_alts") => OsString::from("--use_alts=true"),
                 Some("--use_test_ca") => OsString::from("--use_test_ca=true"),
                 _ => arg,
             })
@@ -95,6 +103,7 @@ impl Opts {
             server_port: pargs.opt_value_from_str("--server_port")?.unwrap_or(10000),
             server_host_override: pargs.opt_value_from_str("--server_host_override")?,
             use_tls: pargs.opt_value_from_str("--use_tls")?.unwrap_or(false),
+            use_alts: pargs.opt_value_from_str("--use_alts")?.unwrap_or(false),
             use_test_ca: pargs.opt_value_from_str("--use_test_ca")?,
             ca_file: pargs.opt_value_from_str("--ca_file")?,
             test_case: pargs.value_from_fn("--test_case", |test_case| {
@@ -103,6 +112,16 @@ impl Opts {
             codec: pargs.value_from_str("--codec")?,
             additional_metadata: pargs.opt_value_from_str("--additional_metadata")?,
         })
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.use_tls && self.use_alts {
+            return Err("--use_tls and --use_alts cannot both be set");
+        }
+        if self.use_alts && matches!(self.codec, Codec::Prost) {
+            return Err("--use_alts is not supported with --codec=prost");
+        }
+        Ok(())
     }
 
     // Whether to trust the test CA instead of the platform's root CAs. Without
@@ -129,6 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     interop::trace_init();
 
     let matches = Opts::parse()?;
+    matches.validate()?;
     let use_test_ca = matches.effective_use_test_ca();
     let ca_file = matches.ca_file.as_deref().unwrap_or("interop/data/ca.pem");
     let host_port = format_host_port(&matches.server_host, matches.server_port);
@@ -175,7 +195,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Codec::Protobuf => {
             let target = format!("dns:///{host_port}");
-            let channel = if matches.use_tls {
+            let (creds, authority): (Arc<dyn ChannelCredentials>, Option<&str>) = if matches.use_tls
+            {
                 let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
                 let creds = if use_test_ca {
@@ -187,26 +208,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     RustlsChannelCredentials::new(GrpcClientTlsConfig::new())?
                 };
-                let mut builder = Channel::builder(&target, Arc::new(creds), grpc_tokio::runtime());
                 let authority = matches
                     .server_host_override
                     .as_deref()
                     .or(use_test_ca.then_some("test.test.google.fr"));
-                if let Some(authority) = authority {
-                    builder = builder.authority(authority);
-                }
-                builder.build()
+                (Arc::new(creds), authority)
+            } else if matches.use_alts {
+                (
+                    Arc::new(AltsChannelCredentials::new()),
+                    matches.server_host_override.as_deref(),
+                )
             } else {
-                let mut builder = Channel::builder(
-                    &target,
+                (
                     Arc::new(LocalChannelCredentials::new()),
-                    grpc_tokio::runtime(),
-                );
-                if let Some(authority) = &matches.server_host_override {
-                    builder = builder.authority(authority);
-                }
-                builder.build()
+                    matches.server_host_override.as_deref(),
+                )
             };
+            let mut builder = Channel::builder(&target, creds, grpc_tokio::runtime());
+            if let Some(authority) = authority {
+                builder = builder.authority(authority);
+            }
+            let channel = builder.build();
             let interceptor = GrpcMetadataInterceptor::new(matches.additional_metadata.as_deref())?;
             let channel = channel.with_interceptor(interceptor);
 
@@ -335,5 +357,50 @@ mod tests {
         assert_eq!(format_host_port("localhost", 8080), "localhost:8080");
         assert_eq!(format_host_port("::1", 8080), "[::1]:8080");
         assert_eq!(format_host_port("[::1]", 8080), "[::1]:8080");
+    }
+
+    fn parse(args: &[&str]) -> Opts {
+        Opts::parse_from(args.iter().map(OsString::from)).unwrap()
+    }
+
+    #[test]
+    fn parse_use_alts_flags() {
+        let opts = parse(&["--codec=protobuf", "--test_case=empty_unary"]);
+        assert!(!opts.use_tls);
+        assert!(!opts.use_alts);
+        assert!(opts.validate().is_ok());
+
+        let opts = parse(&["--codec=protobuf", "--test_case=empty_unary", "--use_alts"]);
+        assert!(opts.use_alts);
+        assert!(opts.validate().is_ok());
+
+        let opts = parse(&[
+            "--codec=protobuf",
+            "--test_case=empty_unary",
+            "--use_tls=false",
+            "--use_alts=true",
+        ]);
+        assert!(!opts.use_tls);
+        assert!(opts.use_alts);
+        assert!(opts.validate().is_ok());
+
+        let opts = parse(&[
+            "--codec=protobuf",
+            "--test_case=empty_unary",
+            "--use_alts=false",
+        ]);
+        assert!(!opts.use_alts);
+        assert!(opts.validate().is_ok());
+
+        let opts = parse(&[
+            "--codec=protobuf",
+            "--test_case=empty_unary",
+            "--use_tls",
+            "--use_alts",
+        ]);
+        assert!(opts.validate().is_err());
+
+        let opts = parse(&["--codec=prost", "--test_case=empty_unary", "--use_alts"]);
+        assert!(opts.validate().is_err());
     }
 }
