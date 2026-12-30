@@ -24,26 +24,23 @@
 
 //! The child policies of the RLS LB policy.
 //!
-//! [`ChildPolicyMap`] owns one child policy per RLS target. Cache entries, and
-//! the policy itself for the default target, hold a [`ChildStateRef`] for each
-//! target they route to, which gives them the child's latest picker and keeps
-//! the child in the map.
-//!
-//! In this module, the LB policy's lock is the mutex that guards the data cache
-//! and the other state that the LB policy shares with its pickers. It doesn't
-//! guard the [`ChildPolicyMap`], which only the LB policy's work loop uses.
+//! [`ChildPolicyMap`] owns one child policy per active RLS target, backed by
+//! [`ChildManager`]. It lives exclusively on the LB policy's work loop and does
+//! no internal locking; the LB policy copies changed [`LbState`]s into its
+//! shared state under the single RLS lock.
 
-use std::collections::BTreeMap;
-use std::mem;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use grpc::__unstable::client::load_balancing::ChannelController;
 use grpc::__unstable::client::load_balancing::FailingPicker;
+use grpc::__unstable::client::load_balancing::LbConfigJson;
+use grpc::__unstable::client::load_balancing::LbPolicy;
+use grpc::__unstable::client::load_balancing::LbPolicyBuilder;
 use grpc::__unstable::client::load_balancing::LbPolicyOptions;
 use grpc::__unstable::client::load_balancing::LbState;
 use grpc::__unstable::client::load_balancing::WorkData;
-use grpc::__unstable::client::load_balancing::child_manager::Child;
+use grpc::__unstable::client::load_balancing::child_manager::ChildManager;
+use grpc::__unstable::client::load_balancing::child_manager::ChildUpdate;
 use grpc::__unstable::client::load_balancing::graceful_switch::GracefulSwitchLbConfig;
 use grpc::__unstable::client::load_balancing::graceful_switch::GracefulSwitchPolicy;
 use grpc::__unstable::client::name_resolution::ResolverUpdate;
@@ -51,181 +48,109 @@ use grpc::client::ConnectivityState;
 
 use crate::config::ChildPolicyConfig;
 
-/// A counted reference to the latest state of the child policy for an RLS
-/// target. Held by cache entries, and by the LB policy for the default target.
+/// Unregistered [`LbPolicyBuilder`] for [`GracefulSwitchPolicy`], allowing
+/// [`ChildManager`] to manage one `GracefulSwitchPolicy` per RLS target.
+#[derive(Debug, Default, Clone, Copy)]
+struct GracefulSwitchBuilder;
+
+impl LbPolicyBuilder for GracefulSwitchBuilder {
+    type LbPolicy = GracefulSwitchPolicy;
+
+    fn build(&self, options: LbPolicyOptions) -> GracefulSwitchPolicy {
+        GracefulSwitchPolicy::new(options.runtime, options.work_scheduler)
+    }
+
+    fn name(&self) -> &'static str {
+        "graceful_switch"
+    }
+
+    fn parse_config(&self, _config: &LbConfigJson) -> Result<GracefulSwitchLbConfig, String> {
+        unreachable!("GracefulSwitchBuilder is not registered in GLOBAL_LB_REGISTRY")
+    }
+}
+
+/// Unregistered policy that immediately reports `TRANSIENT_FAILURE` with a
+/// configured error, used inside [`GracefulSwitchPolicy`] when a target's child
+/// config is invalid.
 ///
-/// This doesn't give access to the child policy, which [`ChildPolicyMap`]
-/// owns, but the map keeps the child for as long as a reference exists.
-///
-/// Intentionally not `Clone`: only [`ChildPolicyMap::get_or_create`] hands out
-/// new references. A picker borrows the reference from the cache and copies
-/// the [`LbState`] via [`Self::state`]. Keeping a counted reference past the
-/// cache lock could prevent the work loop from removing an unused child.
-///
-/// Dropping a reference never drops the child policy, so it is safe while
-/// holding the LB policy's lock. Call [`ChildPolicyMap::remove_unreferenced`]
-/// afterwards.
+/// Because it reports `TRANSIENT_FAILURE` (not `CONNECTING`),
+/// [`GracefulSwitchPolicy`] promotes it immediately and drops any previous
+/// child; and because it is not `READY`, a later valid child policy is promoted
+/// on its first picker update.
 #[derive(Debug)]
-pub(crate) struct ChildStateRef(Arc<ChildState>);
+struct FailingBuilder;
 
-impl ChildStateRef {
-    /// Returns the RLS target.
-    pub(crate) fn target(&self) -> &str {
-        &self.0.target
+impl LbPolicyBuilder for FailingBuilder {
+    type LbPolicy = FailingPolicy;
+
+    fn build(&self, _options: LbPolicyOptions) -> FailingPolicy {
+        FailingPolicy
     }
 
-    /// Returns the connectivity state and picker to use for picks.
-    pub(crate) fn state(&self) -> LbState {
-        self.0.state.lock().unwrap().clone()
+    fn name(&self) -> &'static str {
+        "rls_failing"
+    }
+
+    fn parse_config(&self, _config: &LbConfigJson) -> Result<String, String> {
+        unreachable!("FailingBuilder is not registered in GLOBAL_LB_REGISTRY")
     }
 }
 
-/// The part of a child policy that is shared with pickers.
-///
-/// The methods that change it are private, because [`ChildPolicyMap::updated`]
-/// must be set when it changes. Otherwise the LB policy wouldn't know to
-/// publish a new picker.
 #[derive(Debug)]
-struct ChildState {
-    target: Arc<str>,
-    /// Never held while calling a child policy or a picker.
-    state: Mutex<LbState>,
-}
+struct FailingPolicy;
 
-impl ChildState {
-    fn new(target: &str) -> Self {
-        Self {
-            target: target.into(),
-            state: Mutex::new(LbState::initial()),
-        }
-    }
+impl LbPolicy for FailingPolicy {
+    type LbConfig = String;
 
-    /// Records a state reported by the child policy, and returns true, unless
-    /// it is CONNECTING after TRANSIENT_FAILURE. Then the failing picker is
-    /// kept, so that RPCs fail instead of being queued while a child that can't
-    /// connect alternates between the two states.
-    fn record(&self, new: LbState) -> bool {
-        let mut state = self.state.lock().unwrap();
-        if state.connectivity_state == ConnectivityState::TransientFailure
-            && new.connectivity_state == ConnectivityState::Connecting
-        {
-            return false;
-        }
-        let old = mem::replace(&mut *state, new);
-        // Unlock before dropping the old picker, which can run arbitrary code.
-        drop(state);
-        drop(old);
-        true
-    }
-
-    /// Goes back to the initial state, for a new child policy that replaces an
-    /// invalid config. Unlike with [`Self::record`], this clears
-    /// TRANSIENT_FAILURE, because that was the config error, not a failure of the
-    /// new child policy.
-    fn reset(&self) {
-        *self.state.lock().unwrap() = LbState::initial();
-    }
-}
-
-/// The child policy for one RLS target.
-#[derive(Debug)]
-struct ChildPolicyWrapper {
-    shared: Arc<ChildState>,
-    /// `None` while the config for this target is invalid. `shared` then holds
-    /// a picker that fails RPCs with the config error.
-    policy: Option<Child<GracefulSwitchPolicy>>,
-}
-
-impl ChildPolicyWrapper {
-    fn new(target: &str) -> Self {
-        Self {
-            shared: Arc::new(ChildState::new(target)),
-            policy: None,
-        }
-    }
-
-    /// Sends `update` to the child policy with `config` for this target. Builds
-    /// the child policy first if there is none, using `options`.
-    ///
-    /// Returns the child policy's error if it rejects the update. An invalid
-    /// config isn't an error: it drops the child policy, and RPCs to this
-    /// target fail until there is a valid one.
-    fn update(
+    fn resolver_update(
         &mut self,
-        update: ResolverUpdate,
-        config: &ChildPolicyConfig,
-        options: &LbPolicyOptions,
+        _update: ResolverUpdate,
+        error: &String,
         channel_controller: &mut dyn ChannelController,
     ) -> Result<(), String> {
-        let parsed = match config.parse_for_target(&self.shared.target) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                self.policy = None;
-                let error = format!(
-                    "invalid child policy config for RLS target {:?}: {err}",
-                    self.shared.target
-                );
-                self.shared.record(LbState {
-                    connectivity_state: ConnectivityState::TransientFailure,
-                    picker: Arc::new(FailingPicker { error }),
-                });
-                return Ok(());
-            }
-        };
-
-        let policy = self.policy.get_or_insert_with(|| {
-            // After an invalid config, queue RPCs until the new child policy
-            // reports a state, rather than failing them with the old error.
-            self.shared.reset();
-            let options = LbPolicyOptions {
-                work_scheduler: options.work_scheduler.clone(),
-                runtime: options.runtime.clone(),
-            };
-            Child::from_fn("graceful_switch", options, |options| {
-                GracefulSwitchPolicy::new(options.runtime, options.work_scheduler)
-            })
+        channel_controller.update_picker(LbState {
+            connectivity_state: ConnectivityState::TransientFailure,
+            picker: Arc::new(FailingPicker {
+                error: error.clone(),
+            }),
         });
-        let config = GracefulSwitchLbConfig::new(parsed.builder, parsed.config);
-        let result = policy.resolver_update(update, &config, channel_controller);
-        self.record_state();
-        result
+        Ok(())
     }
 
-    /// Records the state of the child policy if it reported one, and returns
-    /// whether that changed the state or picker. Called after every call into
-    /// the child policy.
-    fn record_state(&mut self) -> bool {
-        self.policy.as_mut().is_some_and(|policy| {
-            policy.take_updated() && self.shared.record(policy.state().clone())
-        })
+    fn work(&mut self, _data: Option<WorkData>, _channel_controller: &mut dyn ChannelController) {}
+
+    fn exit_idle(&mut self, _channel_controller: &mut dyn ChannelController) {}
+}
+
+fn child_config_for(config: &ChildPolicyConfig, target: &str) -> GracefulSwitchLbConfig {
+    match config.parse_for_target(target) {
+        Ok(parsed) => GracefulSwitchLbConfig::new(parsed.builder, parsed.config),
+        Err(err) => GracefulSwitchLbConfig::from_builder(
+            FailingBuilder,
+            format!("invalid child policy config for RLS target {target:?}: {err}"),
+        ),
     }
 }
 
 /// The child policies of the RLS LB policy, keyed by RLS target.
 ///
-/// Only used on the LB policy's work loop, and without holding the LB policy's
-/// lock, because its methods call into child policies or drop them. Pickers get
-/// the state of a child through a [`ChildStateRef`].
+/// Only used on the LB policy's work loop and without holding the LB policy's
+/// lock. Reference counting and picker reads live under the LB policy's single
+/// mutex; the policy calls [`ensure_exists`], [`remove`], and copies changed
+/// [`LbState`]s via [`children`] / [`state`] whenever [`take_updated`] is true.
 ///
-/// Pickers reported by child policies aren't forwarded to the channel. The LB
-/// policy should publish its own picker, with [`aggregate_state`], whenever
-/// [`take_updated`] returns true.
-///
-/// [`aggregate_state`]: Self::aggregate_state
+/// [`ensure_exists`]: Self::ensure_exists
+/// [`remove`]: Self::remove
+/// [`children`]: Self::children
+/// [`state`]: Self::state
 /// [`take_updated`]: Self::take_updated
 #[derive(Debug)]
 pub(crate) struct ChildPolicyMap {
-    /// Ordered, so that children are updated and errors are reported in a
-    /// predictable order.
-    children: BTreeMap<Arc<str>, ChildPolicyWrapper>,
+    children: ChildManager<Arc<str>, GracefulSwitchBuilder>,
     config: ChildPolicyConfig,
     /// Sent to new children. The latest resolver update, but with the endpoints
     /// of the last update that had any, if the latest one had an error.
     latest_update: ResolverUpdate,
-    /// See [`ChildPolicyMap::take_updated`].
-    updated: bool,
-    /// Used to build child policies.
-    options: LbPolicyOptions,
 }
 
 impl ChildPolicyMap {
@@ -237,43 +162,53 @@ impl ChildPolicyMap {
         config: ChildPolicyConfig,
     ) -> Self {
         Self {
-            children: BTreeMap::new(),
+            children: ChildManager::new(options.runtime, options.work_scheduler),
             config,
             latest_update: update,
-            updated: false,
-            options,
         }
     }
 
-    /// Returns a reference to the state of the child for `target`, creating
-    /// the child if there is none.
-    pub(crate) fn get_or_create(
+    /// Creates a child policy for every target in `targets` that doesn't have
+    /// one yet, leaving existing children untouched.
+    pub(crate) fn ensure_exists(
         &mut self,
-        target: &str,
+        targets: &[Arc<str>],
         channel_controller: &mut dyn ChannelController,
-    ) -> ChildStateRef {
-        if let Some(child) = self.children.get(target) {
-            return ChildStateRef(child.shared.clone());
+    ) {
+        let mut new_children: Vec<(Arc<str>, GracefulSwitchLbConfig)> = Vec::new();
+        for target in targets {
+            if self.children.children().all(|(t, _)| t != target)
+                && !new_children.iter().any(|(t, _)| t == target)
+            {
+                new_children.push((target.clone(), child_config_for(&self.config, target)));
+            }
         }
-        let mut child = ChildPolicyWrapper::new(target);
-        let result = child.update(
-            self.latest_update.clone(),
-            &self.config,
-            &self.options,
-            channel_controller,
-        );
-        if result.is_err() {
+        if new_children.is_empty() {
+            return;
+        }
+
+        let existing: Vec<Arc<str>> = self.children.children().map(|(t, _)| t.clone()).collect();
+        let updates = existing
+            .into_iter()
+            .map(|target| ChildUpdate {
+                child_identifier: target,
+                child_policy_builder: GracefulSwitchBuilder,
+                child_update: None,
+            })
+            .chain(new_children.iter().map(|(target, cfg)| ChildUpdate {
+                child_identifier: target.clone(),
+                child_policy_builder: GracefulSwitchBuilder,
+                child_update: Some((self.latest_update.clone(), cfg)),
+            }));
+        if self.children.update(updates, channel_controller).is_err() {
             // There is no resolver update to return the error for, so ask for
             // a new one instead.
             channel_controller.request_resolution();
         }
-        let state = ChildStateRef(child.shared.clone());
-        self.children.insert(child.shared.target.clone(), child);
-        self.updated = true;
-        state
     }
 
-    /// Sends `update` and `config` to every child, and uses them for new ones.
+    /// Sends `update` and `config` to every existing child, and saves them for
+    /// new children.
     ///
     /// If `update` has an error instead of endpoints, existing children get the
     /// error, and new children get the last endpoints.
@@ -285,7 +220,6 @@ impl ChildPolicyMap {
         config: ChildPolicyConfig,
         channel_controller: &mut dyn ChannelController,
     ) -> Result<(), String> {
-        self.updated = true;
         self.config = config;
         self.latest_update = if update.endpoints.is_ok() {
             update.clone()
@@ -293,23 +227,40 @@ impl ChildPolicyMap {
             update.with_endpoints(self.latest_update.endpoints.clone())
         };
 
-        let mut errors = Vec::new();
-        for (target, child) in &mut self.children {
-            let result = child.update(
-                update.clone(),
-                &self.config,
-                &self.options,
-                channel_controller,
-            );
-            if let Err(err) = result {
-                errors.push(format!("target {target:?}: {err}"));
-            }
+        let child_configs: Vec<(Arc<str>, GracefulSwitchLbConfig)> = self
+            .children
+            .children()
+            .map(|(target, _)| (target.clone(), child_config_for(&self.config, target)))
+            .collect();
+        let updates = child_configs.iter().map(|(target, cfg)| ChildUpdate {
+            child_identifier: target.clone(),
+            child_policy_builder: GracefulSwitchBuilder,
+            child_update: Some((update.clone(), cfg)),
+        });
+        self.children.update(updates, channel_controller)
+    }
+
+    /// Removes the children for `targets`, dropping their child policies.
+    pub(crate) fn remove(
+        &mut self,
+        targets: &[Arc<str>],
+        channel_controller: &mut dyn ChannelController,
+    ) {
+        if targets.is_empty() {
+            return;
         }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("; "))
-        }
+        let keep: Vec<Arc<str>> = self
+            .children
+            .children()
+            .filter(|(t, _)| !targets.contains(t))
+            .map(|(t, _)| t.clone())
+            .collect();
+        let updates = keep.into_iter().map(|target| ChildUpdate {
+            child_identifier: target,
+            child_policy_builder: GracefulSwitchBuilder,
+            child_update: None,
+        });
+        let _ = self.children.update(updates, channel_controller);
     }
 
     /// Passes `data` to the child that scheduled it, or drops it if that child
@@ -317,73 +268,45 @@ impl ChildPolicyMap {
     ///
     /// The LB policy must handle its own work items first: `data` must have
     /// been scheduled by a child.
-    pub(crate) fn work(
-        &mut self,
-        mut data: WorkData,
-        channel_controller: &mut dyn ChannelController,
-    ) {
-        for child in self.children.values_mut() {
-            let Some(policy) = &mut child.policy else {
-                continue;
-            };
-            match policy.try_work(data, channel_controller) {
-                Ok(()) => {
-                    self.updated |= child.record_state();
-                    return;
-                }
-                Err(unclaimed) => data = unclaimed,
-            }
-        }
+    pub(crate) fn work(&mut self, data: WorkData, channel_controller: &mut dyn ChannelController) {
+        self.children.work(Some(data), channel_controller);
     }
 
     /// Asks every child to leave IDLE.
     pub(crate) fn exit_idle(&mut self, channel_controller: &mut dyn ChannelController) {
-        for child in self.children.values_mut() {
-            if let Some(policy) = &mut child.policy {
-                policy.exit_idle(channel_controller);
-                self.updated |= child.record_state();
-            }
-        }
+        self.children.exit_idle(channel_controller);
     }
 
-    /// Removes the children that no [`ChildStateRef`] refers to.
-    ///
-    /// Dropping a reference doesn't remove its child, so the LB policy must call
-    /// this after it may have dropped any: when cache entries are removed or
-    /// their targets replaced, and when the default target changes.
-    pub(crate) fn remove_unreferenced(&mut self) {
-        let len = self.children.len();
-        // A child whose only reference is the map's can't gain another one
-        // here, because only `get_or_create` could add it.
+    /// Returns the target and latest [`LbState`] of every current child.
+    pub(crate) fn children(&self) -> impl Iterator<Item = (&Arc<str>, &LbState)> {
         self.children
-            .retain(|_, child| Arc::strong_count(&child.shared) > 1);
-        self.updated |= self.children.len() != len;
+            .children()
+            .map(|(target, child)| (target, child.state()))
+    }
+
+    /// Returns the latest [`LbState`] of the child for `target`, if present.
+    pub(crate) fn state(&self, target: &str) -> Option<&LbState> {
+        self.children
+            .children()
+            .find(|(t, _)| t.as_ref() == target)
+            .map(|(_, child)| child.state())
     }
 
     /// Returns the connectivity state to report to the channel: the first of
     /// READY, CONNECTING, IDLE and TRANSIENT_FAILURE that a child is in, or
     /// IDLE if there are no children.
     pub(crate) fn aggregate_state(&self) -> ConnectivityState {
-        self.children
-            .values()
-            .map(|child| child.shared.state.lock().unwrap().connectivity_state)
-            .min_by_key(|state| match state {
-                ConnectivityState::Ready => 0,
-                ConnectivityState::Connecting => 1,
-                ConnectivityState::Idle => 2,
-                ConnectivityState::TransientFailure => 3,
-            })
-            .unwrap_or(ConnectivityState::Idle)
+        if self.children.children().next().is_none() {
+            ConnectivityState::Idle
+        } else {
+            self.children.aggregate_states()
+        }
     }
 
-    /// Returns true if the state or picker of a child changed, a child was added
-    /// or removed, or [`ChildPolicyMap::update`] was called, since the last
-    /// call.
-    ///
-    /// This doesn't cover the data cache: the LB policy must also publish a new
-    /// picker when a cache change can affect queued RPCs.
+    /// Returns true if any child reported a new state/picker, or if any child
+    /// was added or removed, since the last call.
     pub(crate) fn take_updated(&mut self) -> bool {
-        mem::take(&mut self.updated)
+        self.children.child_updated()
     }
 }
 
@@ -590,15 +513,15 @@ mod tests {
         })
     }
 
-    fn get_or_create(env: &mut Env, target: &str) -> ChildStateRef {
-        env.policy.get_or_create(target, &mut env.tcc)
+    fn ensure_exists(env: &mut Env, target: &str) {
+        let target: Arc<str> = Arc::from(target);
+        env.policy.ensure_exists(&[target], &mut env.tcc);
     }
 
-    /// Creates the child for `target`, and returns its state and subchannel.
-    fn create_child(env: &mut Env, target: &str) -> (ChildStateRef, Arc<dyn Subchannel>) {
-        let child = get_or_create(env, target);
-        let subchannel = env.expect_new_subchannel_for(&format!("{target}/addr"));
-        (child, subchannel)
+    /// Creates the child for `target`, and returns its subchannel.
+    fn create_child(env: &mut Env, target: &str) -> Arc<dyn Subchannel> {
+        ensure_exists(env, target);
+        env.expect_new_subchannel_for(&format!("{target}/addr"))
     }
 
     /// Changes the state of `subchannel`, and delivers it to the map.
@@ -608,126 +531,87 @@ mod tests {
         env.policy.work(data, &mut env.tcc);
     }
 
-    /// Like [`set_state`], with TRANSIENT_FAILURE.
-    fn fail(env: &mut Env, subchannel: &Arc<dyn Subchannel>, error: &str) {
-        set_state(env, subchannel, SubchannelState::transient_failure(error));
+    fn pick(env: &Env, target: &str) -> PickResult {
+        env.policy
+            .state(target)
+            .unwrap()
+            .picker
+            .pick(PickOptions::new(
+                &new_request_headers(),
+                &CallOptions::new(),
+            ))
     }
 
-    fn pick(child: &ChildStateRef) -> PickResult {
-        child.state().picker.pick(PickOptions::new(
-            &new_request_headers(),
-            &CallOptions::new(),
-        ))
+    fn assert_queues(env: &Env, target: &str, want: ConnectivityState) {
+        assert_eq!(env.policy.state(target).unwrap().connectivity_state, want);
+        assert!(matches!(pick(env, target), PickResult::Queue));
     }
 
-    fn assert_queues(child: &ChildStateRef, want: ConnectivityState) {
-        assert_eq!(child.state().connectivity_state, want);
-        assert!(matches!(pick(child), PickResult::Queue));
-    }
-
-    fn assert_picks(child: &ChildStateRef, subchannel: &Arc<dyn Subchannel>) {
-        assert_eq!(child.state().connectivity_state, ConnectivityState::Ready);
-        assert_eq!(&pick(child).unwrap_pick().subchannel, subchannel);
-    }
-
-    fn assert_fails(child: &ChildStateRef, error: &str) {
+    fn assert_picks(env: &Env, target: &str, subchannel: &Arc<dyn Subchannel>) {
         assert_eq!(
-            child.state().connectivity_state,
+            env.policy.state(target).unwrap().connectivity_state,
+            ConnectivityState::Ready
+        );
+        assert_eq!(&pick(env, target).unwrap_pick().subchannel, subchannel);
+    }
+
+    fn assert_fails(env: &Env, target: &str, error: &str) {
+        assert_eq!(
+            env.policy.state(target).unwrap().connectivity_state,
             ConnectivityState::TransientFailure
         );
-        let PickResult::Fail(status) = pick(child) else {
+        let PickResult::Fail(status) = pick(env, target) else {
             panic!("expected the pick to fail");
         };
         assert_eq!(status.message(), error);
     }
 
     #[test]
-    fn references_to_a_target_share_a_child() {
+    fn ensure_exists_reuses_existing_child() {
         let mut env = new_env();
-        let (first, subchannel) = create_child(&mut env, "a");
-        assert_eq!(first.target(), "a");
-        let second = get_or_create(&mut env, "a");
+        let subchannel = create_child(&mut env, "a");
+        ensure_exists(&mut env, "a");
         // The child isn't created or updated again.
         env.expect_no_events();
 
         set_state(&mut env, &subchannel, SubchannelState::ready());
-        assert_picks(&first, &subchannel);
-        assert_picks(&second, &subchannel);
+        assert_picks(&env, "a", &subchannel);
     }
 
     #[test]
-    fn child_is_removed_after_its_last_reference() {
+    fn remove_drops_only_named_children() {
         let mut env = new_env();
-        let (first, old_subchannel) = create_child(&mut env, "a");
-        let second = get_or_create(&mut env, "a");
-        let (_b, _) = create_child(&mut env, "b");
+        let old_subchannel = create_child(&mut env, "a");
+        create_child(&mut env, "b");
         assert!(env.policy.take_updated());
 
-        drop(first);
-        env.policy.remove_unreferenced();
-        assert_eq!(env.policy.children.len(), 2);
-        assert!(!env.policy.take_updated());
-
-        drop(second);
-        env.policy.remove_unreferenced();
-        assert_eq!(env.policy.children.len(), 1);
+        env.policy.remove(&[Arc::from("a")], &mut env.tcc);
+        assert!(env.policy.state("a").is_none());
+        assert!(env.policy.state("b").is_some());
         assert!(env.policy.take_updated());
+
         // The other child is still there, so it isn't created again.
-        get_or_create(&mut env, "b");
+        ensure_exists(&mut env, "b");
         env.expect_no_events();
 
         // The target gets a new child, which doesn't get work of the old one.
-        let (new, new_subchannel) = create_child(&mut env, "a");
+        let new_subchannel = create_child(&mut env, "a");
         assert_ne!(&new_subchannel, &old_subchannel);
         set_state(&mut env, &old_subchannel, SubchannelState::ready());
-        assert_queues(&new, ConnectivityState::Connecting);
+        assert_queues(&env, "a", ConnectivityState::Connecting);
     }
 
     #[test]
     fn work_is_passed_to_the_child_that_scheduled_it() {
         let mut env = new_env();
-        let (a, _subchannel_a) = create_child(&mut env, "a");
-        let (b, subchannel_b) = create_child(&mut env, "b");
-        let (c, _subchannel_c) = create_child(&mut env, "c");
+        let _subchannel_a = create_child(&mut env, "a");
+        let subchannel_b = create_child(&mut env, "b");
+        let _subchannel_c = create_child(&mut env, "c");
 
         set_state(&mut env, &subchannel_b, SubchannelState::ready());
-        assert_queues(&a, ConnectivityState::Connecting);
-        assert_picks(&b, &subchannel_b);
-        assert_queues(&c, ConnectivityState::Connecting);
-    }
-
-    #[test]
-    fn state_after_transient_failure() {
-        // CONNECTING is ignored, along with its picker.
-        let mut env = new_env();
-        let (child, subchannel) = create_child(&mut env, "a");
-        fail(&mut env, &subchannel, "first");
-        assert_fails(&child, "first");
-        assert!(env.policy.take_updated());
-        set_state(&mut env, &subchannel, SubchannelState::connecting());
-        assert_fails(&child, "first");
-        assert!(!env.policy.take_updated());
-        assert_eq!(
-            env.policy.aggregate_state(),
-            ConnectivityState::TransientFailure
-        );
-
-        // A new failure replaces the error, and CONNECTING is still ignored.
-        fail(&mut env, &subchannel, "second");
-        assert_fails(&child, "second");
-        assert!(env.policy.take_updated());
-        set_state(&mut env, &subchannel, SubchannelState::connecting());
-        assert_fails(&child, "second");
-
-        // READY and IDLE are not ignored, and CONNECTING isn't after them.
-        for state in [SubchannelState::ready(), SubchannelState::idle()] {
-            fail(&mut env, &subchannel, "again");
-            set_state(&mut env, &subchannel, state.clone());
-            assert_eq!(child.state().connectivity_state, state.connectivity_state);
-            assert!(env.policy.take_updated());
-            set_state(&mut env, &subchannel, SubchannelState::connecting());
-            assert_queues(&child, ConnectivityState::Connecting);
-        }
+        assert_queues(&env, "a", ConnectivityState::Connecting);
+        assert_picks(&env, "b", &subchannel_b);
+        assert_queues(&env, "c", ConnectivityState::Connecting);
     }
 
     #[test]
@@ -754,11 +638,9 @@ mod tests {
         ];
         for (states, want) in cases {
             let mut env = new_env();
-            let mut children = Vec::new();
             for (i, state) in states.iter().enumerate() {
-                let (child, subchannel) = create_child(&mut env, &format!("target{i}"));
+                let subchannel = create_child(&mut env, &format!("target{i}"));
                 set_state(&mut env, &subchannel, state.clone());
-                children.push(child);
             }
             assert_eq!(env.policy.aggregate_state(), want, "states: {states:?}");
         }
@@ -769,29 +651,32 @@ mod tests {
         const ERROR: &str = "invalid child policy config for RLS target \"bad\": rejected target";
 
         let mut env = new_env_with(update_with("addr"), config_rejecting("bad"));
-        let bad = get_or_create(&mut env, "bad");
+        ensure_exists(&mut env, "bad");
         // No child policy was built, and the error isn't one that a new
         // resolver update could fix.
         env.expect_no_events();
-        assert_fails(&bad, ERROR);
-        let (good, _) = create_child(&mut env, "good");
-        assert_queues(&good, ConnectivityState::Connecting);
+        assert_fails(&env, "bad", ERROR);
+        create_child(&mut env, "good");
+        assert_queues(&env, "good", ConnectivityState::Connecting);
         env.policy.exit_idle(&mut env.tcc);
         env.expect_connect_to("good/addr");
         env.expect_no_events();
 
-        // A valid config builds the child policy. RPCs are queued until it
-        // reports a state.
+        // A valid config builds the child policy as pending; GracefulSwitchPolicy
+        // promotes it as soon as it reports its first picker (since the failing
+        // policy is not READY).
         env.policy.take_updated();
         env.policy
             .update(update_with("addr"), default_config(), &mut env.tcc)
             .unwrap();
         let subchannel = env.expect_new_subchannel_for("bad/addr");
         env.expect_new_subchannel_for("good/addr");
+        assert_fails(&env, "bad", ERROR);
+        set_state(&mut env, &subchannel, SubchannelState::connecting());
         assert!(env.policy.take_updated());
-        assert_queues(&bad, ConnectivityState::Connecting);
+        assert_queues(&env, "bad", ConnectivityState::Connecting);
         set_state(&mut env, &subchannel, SubchannelState::ready());
-        assert_picks(&bad, &subchannel);
+        assert_picks(&env, "bad", &subchannel);
 
         // An invalid config drops the child policy, even if it was READY.
         env.policy.take_updated();
@@ -801,16 +686,16 @@ mod tests {
         env.expect_new_subchannel_for("good/addr");
         env.expect_no_events();
         assert!(env.policy.take_updated());
-        assert_fails(&bad, ERROR);
+        assert_fails(&env, "bad", ERROR);
         set_state(&mut env, &subchannel, SubchannelState::ready());
-        assert_fails(&bad, ERROR);
+        assert_fails(&env, "bad", ERROR);
     }
 
     #[test]
     fn update_reaches_existing_and_new_children() {
         let mut env = new_env();
-        let _a = create_child(&mut env, "a");
-        let _b = create_child(&mut env, "b");
+        create_child(&mut env, "a");
+        create_child(&mut env, "b");
 
         let mut update = update_with("new");
         update.attributes = ResolverUpdateAttributes::new().add(TestAttribute("attribute"));
@@ -819,7 +704,7 @@ mod tests {
             .unwrap();
         env.expect_new_subchannels(&["a/new/attribute", "b/new/attribute"]);
 
-        let _c = get_or_create(&mut env, "c");
+        ensure_exists(&mut env, "c");
         env.expect_new_subchannel_for("c/new/attribute");
         env.expect_no_events();
     }
@@ -827,8 +712,8 @@ mod tests {
     #[test]
     fn resolver_error_reaches_only_existing_children() {
         let mut env = new_env();
-        let _a = create_child(&mut env, "a");
-        let _b = create_child(&mut env, "b");
+        create_child(&mut env, "a");
+        create_child(&mut env, "b");
 
         let result = env.policy.update(
             update_with_error("no such host"),
@@ -837,12 +722,12 @@ mod tests {
         );
         assert_eq!(
             result,
-            Err("target \"a\": no such host; target \"b\": no such host".to_string())
+            Err("child \"a\": no such host; child \"b\": no such host".to_string())
         );
         env.expect_no_events();
 
         // A new child gets the last endpoints.
-        let _c = create_child(&mut env, "c");
+        create_child(&mut env, "c");
         env.expect_no_events();
     }
 
@@ -850,10 +735,10 @@ mod tests {
     fn new_child_that_rejects_the_update_requests_resolution() {
         // There are no earlier endpoints to use.
         let mut env = new_env_with(update_with_error("no such host"), default_config());
-        let child = get_or_create(&mut env, "a");
+        ensure_exists(&mut env, "a");
         env.expect_request_resolution();
         env.expect_no_events();
-        assert_queues(&child, ConnectivityState::Connecting);
+        assert_queues(&env, "a", ConnectivityState::Connecting);
 
         // The child gets the next update.
         env.policy
@@ -865,7 +750,7 @@ mod tests {
     #[test]
     fn child_policy_change_keeps_the_old_child_until_the_new_one_is_ready() {
         let mut env = new_env();
-        let (child, old_subchannel) = create_child(&mut env, "a");
+        let old_subchannel = create_child(&mut env, "a");
         set_state(&mut env, &old_subchannel, SubchannelState::ready());
 
         env.policy
@@ -876,18 +761,18 @@ mod tests {
             )
             .unwrap();
         let new_subchannel = env.expect_new_subchannel_for("a/addr");
-        assert_picks(&child, &old_subchannel);
+        assert_picks(&env, "a", &old_subchannel);
         set_state(&mut env, &new_subchannel, SubchannelState::connecting());
-        assert_picks(&child, &old_subchannel);
+        assert_picks(&env, "a", &old_subchannel);
         set_state(&mut env, &new_subchannel, SubchannelState::ready());
-        assert_picks(&child, &new_subchannel);
+        assert_picks(&env, "a", &new_subchannel);
     }
 
     #[test]
     fn exit_idle_reaches_every_child() {
         let mut env = new_env();
-        let _a = create_child(&mut env, "a");
-        let _b = create_child(&mut env, "b");
+        create_child(&mut env, "a");
+        create_child(&mut env, "b");
         env.policy.exit_idle(&mut env.tcc);
         env.expect_connect_to("a/addr");
         env.expect_connect_to("b/addr");

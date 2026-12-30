@@ -75,8 +75,9 @@ async fn refresh_removes_child_while_its_picker_is_running() {
         h.shared().try_lock().is_ok(),
         "child pick holds the RLS lock"
     );
-    // A state update takes A's own mutex. It too must be able to finish
-    // before the in-flight pick returns, without changing that pick's result.
+    // A state update copies A's new state under the RLS lock. It must be able
+    // to finish before the in-flight pick returns, without changing that pick's
+    // result.
     a.fail("A disconnected");
     h.env.run_work();
     h.picker(TransientFailure);
@@ -169,6 +170,8 @@ async fn default_keeps_a_child_alive_but_an_old_picker_does_not() {
     let no_default = h.configure(None, Connecting);
     assert!(a.dropped());
     assert_failure(pick(&no_default, "Two"), "RLS returned no targets");
+    // Even a picker published before the default was removed sees the change.
+    assert_failure(pick(&retained, "Two"), "RLS returned no targets");
     assert!(h.requests.try_recv().is_err());
     drop(retained);
 }
@@ -202,6 +205,27 @@ async fn failed_refresh_preserves_valid_data_and_suppresses_another_lookup() {
             .stale_header
             .is_none()
     );
+}
+
+#[test]
+fn dropped_policy_tears_down_children_and_queues_without_lookup() {
+    let mut h = Harness::new();
+    let initial = h.configure(None, Idle);
+    assert_eq!(pick(&initial, "One"), PickResult::Queue);
+    h.reply(&["A"], "route");
+    h.picker(Connecting);
+    let a = h.child();
+    a.ready("A");
+    h.env.run_work();
+    let retained = h.picker(Ready);
+
+    let requests = h.requests;
+    drop(h.env);
+    assert!(a.dropped());
+    // Cached hit and cache miss both queue without starting a new RLS lookup.
+    assert_eq!(pick(&retained, "One"), PickResult::Queue);
+    assert_eq!(pick(&retained, "Two"), PickResult::Queue);
+    assert!(requests.try_recv().is_err());
 }
 
 fn pick(picker: &Arc<dyn Picker>, method: &str) -> PickResult {
@@ -276,7 +300,8 @@ impl Harness {
             },
             "childPolicy": [{ CHILD_POLICY: {} }],
             "childPolicyConfigTargetFieldName": "target",
-        })).unwrap();
+        }))
+        .unwrap();
         let mut update = ResolverUpdate::default();
         update.attributes = update.attributes.add(self.created.clone());
         self.env

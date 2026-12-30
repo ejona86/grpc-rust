@@ -449,6 +449,19 @@ impl fmt::Debug for BackoffTimer {
     }
 }
 
+impl<T> Evicted<T> {
+    /// Returns all targets released by this eviction, from both replaced target
+    /// lists and evicted entries (including expired ones).
+    pub(crate) fn targets(&self) -> impl Iterator<Item = &T> {
+        self.replaced_targets.iter().chain(
+            self.entries
+                .iter()
+                .filter_map(|entry| entry.data.as_ref())
+                .flat_map(|data| data.targets.iter()),
+        )
+    }
+}
+
 impl<T> Default for Evicted<T> {
     fn default() -> Self {
         Self {

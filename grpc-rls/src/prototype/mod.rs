@@ -22,15 +22,19 @@
  *
  */
 
-//! Preview of the RLS picker and policy with a mock control channel.
+//! Preview of the RLS picker and policy using a single RLS lock and a
+//! work-loop-only [`ChildPolicyMap`] backed by `ChildManager`.
 //! No registration, throttling, timers or channel replacement.
 //!
-//! The RLS lock protects the cache and pending lookups, not the child policies.
-//! Only the work loop owns those. While holding the RLS lock, picks can briefly
-//! take a child's state lock to copy its state and picker, never the reverse.
-//! Neither side calls into a child policy or picker with either lock held.
+//! The single RLS lock protects the cache, pending lookups, and a table of each
+//! active target's latest [`LbState`] and reference count. The child policies
+//! themselves are owned exclusively by the work loop without any lock. Neither
+//! side calls into or drops a child policy or child picker while holding the
+//! RLS lock.
 
 use std::collections::HashMap;
+use std::mem;
+use std::slice;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::mpsc;
@@ -54,9 +58,7 @@ use grpc::rt::GrpcRuntime;
 
 use crate::cache::BackoffTimer;
 use crate::cache::DataCache;
-use crate::cache::Evicted;
 use crate::child_policy::ChildPolicyMap;
-use crate::child_policy::ChildStateRef;
 use crate::config::RlsLbConfig;
 use crate::config::RouteLookupConfig;
 use crate::keys::CacheKey;
@@ -65,13 +67,23 @@ use crate::keys::KeyMap;
 
 mod tests;
 
-/// All generations of RLS pickers share this same cache. Replacing an entry
-/// releases its references even if the channel still has an older picker.
+/// Latest state and exact reference count (from cache entries and
+/// `default_target`) of one active RLS target.
+#[derive(Debug)]
+struct TargetSlot {
+    state: LbState,
+    refs: usize,
+}
+
+/// All generations of RLS pickers share this single mutex-guarded state.
 #[derive(Debug)]
 struct SharedState {
-    cache: DataCache<ChildStateRef>,
+    cache: DataCache<Arc<str>>,
     // A pending lookup owns the backoff state until its response arrives.
     pending: HashMap<CacheKey, Option<ExponentialBackoff>>,
+    targets: HashMap<Arc<str>, TargetSlot>,
+    default_target: Option<Arc<str>>,
+    shutdown: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -80,7 +92,6 @@ struct RlsPicker {
     runtime: GrpcRuntime,
     config: Arc<RouteLookupConfig>,
     authority: Arc<str>,
-    default: Option<LbState>,
     control: MockControlChannel,
 }
 
@@ -94,7 +105,7 @@ impl Picker for RlsPicker {
         );
         let (decision, lookup) = {
             let mut shared = self.shared.lock().unwrap();
-            shared.prepare_pick(&key, self.default.as_ref(), self.runtime.now())
+            shared.prepare_pick(&key, self.runtime.now())
         };
         if let Some(request) = lookup {
             self.control.start(request);
@@ -107,32 +118,36 @@ impl SharedState {
     /// Selects a pick action and reserves any needed lookup under the RLS lock.
     /// The caller performs both after unlocking. A stale hit can do both:
     /// delegate to a child and refresh the cached response.
-    fn prepare_pick(
-        &mut self,
-        key: &KeyMap<'_>,
-        default: Option<&LbState>,
-        now: Instant,
-    ) -> (Decision, Option<Request>) {
+    fn prepare_pick(&mut self, key: &KeyMap<'_>, now: Instant) -> (Decision, Option<Request>) {
+        if self.shutdown {
+            // Queue without starting a lookup: when a parent policy such as
+            // GracefulSwitchPolicy drops this policy, any new picker for a new
+            // policy takes time to propagate to all RPCs and so some RPCs can
+            // see this old picker. Queue to retry on one of those newer pickers.
+            return (Decision::Queue, None);
+        }
+
         let borrowed: &dyn CacheKeyRef = key;
         let entry = self.cache.get(borrowed);
         let data = entry.and_then(|e| e.valid_data(now));
         let decision = if let Some(data) = data {
-            // Borrow each ChildStateRef and clone only the selected picker.
-            // An in-flight pick must not keep the child policy in the map.
             let targets = data.targets();
-            let (_, state) = targets
+            let picker = targets
                 .iter()
-                .map(ChildStateRef::state)
                 .enumerate()
-                .find(|(i, state)| {
-                    state.connectivity_state != ConnectivityState::TransientFailure
-                        || i + 1 == targets.len()
+                .find_map(|(i, target)| {
+                    let state = &self.targets[target].state;
+                    (state.connectivity_state != ConnectivityState::TransientFailure
+                        || i + 1 == targets.len())
+                    .then(|| state.picker.clone())
                 })
                 .expect("non-empty RLS response");
-            Decision::Delegate(state.picker, data.header_data().into())
+            Decision::Delegate(picker, data.header_data().into())
         } else if let Some(error) = entry.and_then(|e| e.backoff_status(now)) {
-            match default {
-                Some(state) => Decision::Delegate(state.picker.clone(), Box::default()),
+            match &self.default_target {
+                Some(target) => {
+                    Decision::Delegate(self.targets[target].state.picker.clone(), Box::default())
+                }
                 None => Decision::Fail(unavailable(format!("RLS lookup failed: {error}"))),
             }
         } else {
@@ -151,6 +166,44 @@ impl SharedState {
             None
         };
         (decision, lookup)
+    }
+
+    fn acquire(&mut self, target: &Arc<str>, init_state: impl FnOnce() -> LbState) {
+        let slot = self
+            .targets
+            .entry(target.clone())
+            .or_insert_with(|| TargetSlot {
+                state: init_state(),
+                refs: 0,
+            });
+        slot.refs += 1;
+    }
+
+    fn release_all(
+        &mut self,
+        targets: impl Iterator<Item = Arc<str>>,
+        old_states: &mut Vec<LbState>,
+    ) -> Vec<Arc<str>> {
+        let mut dead = Vec::new();
+        for target in targets {
+            let slot = self.targets.get_mut(&target).expect("refcounted target");
+            slot.refs -= 1;
+            if slot.refs == 0 {
+                old_states.push(self.targets.remove(&target).unwrap().state);
+                dead.push(target);
+            }
+        }
+        dead
+    }
+
+    fn sync_states(&mut self, children: &ChildPolicyMap, old_states: &mut Vec<LbState>) {
+        for (target, state) in children.children() {
+            if let Some(slot) = self.targets.get_mut(target)
+                && slot.state != *state
+            {
+                old_states.push(mem::replace(&mut slot.state, state.clone()));
+            }
+        }
     }
 }
 
@@ -186,7 +239,6 @@ impl Decision {
 #[derive(Debug)]
 struct PolicyState {
     children: ChildPolicyMap,
-    default: Option<ChildStateRef>,
     picker: RlsPicker,
 }
 
@@ -196,6 +248,23 @@ struct RlsLbPolicy {
     authority: Arc<str>,
     requests: mpsc::Sender<Lookup>,
     state: Option<PolicyState>,
+}
+
+impl Drop for RlsLbPolicy {
+    fn drop(&mut self) {
+        if let Some(state) = &self.state {
+            let old = {
+                let mut shared = state.picker.shared.lock().unwrap();
+                shared.shutdown = true;
+                shared.default_target = None;
+                shared.pending.clear();
+                mem::take(&mut shared.targets)
+            };
+            drop(old);
+            // `state.children` drops immediately after this, tearing down all
+            // child policies even if an old picker is still alive.
+        }
+    }
 }
 
 impl LbPolicy for RlsLbPolicy {
@@ -217,6 +286,9 @@ impl LbPolicy for RlsLbPolicy {
                     // RPCs. Cancel the timer when the BackoffTimer is dropped.
                     cache: DataCache::new(route.cache_size_bytes, |_| BackoffTimer::new(|| {})),
                     pending: HashMap::new(),
+                    targets: HashMap::new(),
+                    default_target: None,
+                    shutdown: false,
                 };
                 let options = LbPolicyOptions {
                     runtime: self.options.runtime.clone(),
@@ -225,12 +297,10 @@ impl LbPolicy for RlsLbPolicy {
                 result = Ok(());
                 self.state.insert(PolicyState {
                     children: ChildPolicyMap::new(options, update, config.child_policy.clone()),
-                    default: None,
                     picker: RlsPicker {
                         shared: Arc::new(Mutex::new(shared)),
                         runtime: self.options.runtime.clone(),
                         authority: self.authority.clone(),
-                        default: None,
                         config: route.clone(),
                         control: MockControlChannel {
                             requests: self.requests.clone(),
@@ -247,17 +317,36 @@ impl LbPolicy for RlsLbPolicy {
                 state
             }
         };
-        state.default = route
-            .default_target
-            .as_deref()
-            .map(|target| state.children.get_or_create(target, controller));
-        let evicted = {
+
+        let new_default: Option<Arc<str>> = route.default_target.as_deref().map(Arc::from);
+        if let Some(def) = &new_default {
+            state
+                .children
+                .ensure_exists(slice::from_ref(def), controller);
+        }
+
+        let mut old_states = Vec::new();
+        let (evicted, dead) = {
             let mut shared = state.picker.shared.lock().unwrap();
-            shared
+            shared.sync_states(&state.children, &mut old_states);
+            if let Some(def) = &new_default {
+                shared.acquire(def, || state.children.state(def).unwrap().clone());
+            }
+            let old_default = mem::replace(&mut shared.default_target, new_default);
+            let evicted = shared
                 .cache
-                .resize(route.cache_size_bytes, self.options.runtime.now())
+                .resize(route.cache_size_bytes, self.options.runtime.now());
+            let dead = shared.release_all(
+                old_default.into_iter().chain(evicted.targets().cloned()),
+                &mut old_states,
+            );
+            (evicted, dead)
         };
-        state.finish_update(evicted, controller);
+        drop(old_states);
+        drop(evicted);
+        state.children.remove(&dead, controller);
+        let _ = state.children.take_updated();
+        state.publish(controller);
         result
     }
 
@@ -269,9 +358,7 @@ impl LbPolicy for RlsLbPolicy {
             Ok(reply) => state.complete(reply, controller),
             Err(data) => {
                 state.children.work(data, controller);
-                if state.children.take_updated() {
-                    state.publish(controller);
-                }
+                state.sync_and_publish(controller);
             }
         }
     }
@@ -279,34 +366,50 @@ impl LbPolicy for RlsLbPolicy {
     fn exit_idle(&mut self, controller: &mut dyn ChannelController) {
         if let Some(state) = &mut self.state {
             state.children.exit_idle(controller);
-            if state.children.take_updated() {
-                state.publish(controller);
-            }
+            state.sync_and_publish(controller);
         }
     }
 }
 
 impl PolicyState {
+    fn sync_and_publish(&mut self, controller: &mut dyn ChannelController) {
+        if !self.children.take_updated() {
+            return;
+        }
+        let mut old_states = Vec::new();
+        {
+            let mut shared = self.picker.shared.lock().unwrap();
+            shared.sync_states(&self.children, &mut old_states);
+        }
+        drop(old_states);
+        self.publish(controller);
+    }
+
     fn complete(&mut self, reply: LookupComplete, controller: &mut dyn ChannelController) {
         let LookupComplete { key, result } = reply;
-        // The key stays pending while we call into child policies. Acquire the
-        // new refs before releasing the old ones, so overlapping targets survive.
+        // The key stays pending while we call into child policies. Create any
+        // missing targets outside the RLS lock before acquiring references.
         let result = result.and_then(|response| {
             if response.targets.is_empty() {
                 return Err(unavailable("RLS returned no targets"));
             }
-            let targets = response
-                .targets
-                .iter()
-                .map(|target| self.children.get_or_create(target, controller))
-                .collect::<Box<[_]>>();
+            let targets: Box<[Arc<str>]> = response.targets.into_iter().map(Arc::from).collect();
+            self.children.ensure_exists(&targets, controller);
             Ok((targets, response.header))
         });
-        let evicted = {
+
+        let mut old_states = Vec::new();
+        let (evicted, dead) = {
             let mut shared = self.picker.shared.lock().unwrap();
             let now = self.picker.runtime.now();
+            // Acquire before evicting so overlapping targets stay alive.
+            if let Ok((targets, _)) = &result {
+                for target in targets {
+                    shared.acquire(target, || self.children.state(target).unwrap().clone());
+                }
+            }
             let backoff = shared.pending.remove(&key).expect("one reply per lookup");
-            match result {
+            let evicted = match result {
                 Ok((targets, header)) => shared.cache.update_success(
                     key,
                     now,
@@ -316,30 +419,21 @@ impl PolicyState {
                     self.picker.config.stale_age,
                 ),
                 Err(error) => shared.cache.update_failure(key, now, error, backoff),
-            }
+            };
+            let dead = shared.release_all(evicted.targets().cloned(), &mut old_states);
+            (evicted, dead)
         };
-        self.finish_update(evicted, controller);
-    }
 
-    /// Finish a resolver update or lookup response on the work loop.
-    fn finish_update(
-        &mut self,
-        evicted: Evicted<ChildStateRef>,
-        controller: &mut dyn ChannelController,
-    ) {
-        // Evicted entries, replaced target lists and the previous default can
-        // all hold the last ref. Release them before pruning, outside the lock.
+        drop(old_states);
         drop(evicted);
-        self.children.remove_unreferenced();
+        self.children.remove(&dead, controller);
         // Clear the flag, but wake queued RPCs even if no child changed.
         // For example, a lookup may have returned an already READY target.
-        self.children.take_updated();
+        let _ = self.children.take_updated();
         self.publish(controller);
     }
 
-    fn publish(&mut self, controller: &mut dyn ChannelController) {
-        // A published picker never owns a reference counted by the child map.
-        self.picker.default = self.default.as_ref().map(ChildStateRef::state);
+    fn publish(&self, controller: &mut dyn ChannelController) {
         controller.update_picker(LbState {
             connectivity_state: self.children.aggregate_state(),
             picker: Arc::new(self.picker.clone()),
